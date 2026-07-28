@@ -41,7 +41,7 @@ const STYLE = `
 .fr-mono { font-family: "Space Grotesk", sans-serif; }
 
 .fr-header {
-  padding: 28px 20px 18px;
+  padding: max(28px, env(safe-area-inset-top)) 20px 18px;
   border-bottom: 1px solid var(--hairline);
 }
 .fr-eyebrow {
@@ -403,7 +403,7 @@ const STYLE = `
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 18px 16px 12px;
+  padding: max(18px, env(safe-area-inset-top)) 16px 12px;
   border-bottom: 1px solid var(--hairline);
   flex-shrink: 0;
 }
