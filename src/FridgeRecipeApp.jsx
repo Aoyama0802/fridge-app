@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Plus,
   X,
@@ -221,6 +221,48 @@ const STYLE = `
   border-radius: 10px;
   padding: 14px;
   margin-bottom: 16px;
+}
+.fr-form-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 14px;
+  background: var(--panel-2);
+  border-radius: 8px;
+  padding: 3px;
+}
+.fr-form-tab {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.fr-form-tab.active {
+  background: var(--fresh);
+  color: #10230c;
+}
+.fr-paste-hint {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin-bottom: 10px;
+}
+.fr-paste-hint ol { margin: 6px 0 0; padding-left: 18px; }
+.fr-paste-hint li { margin-bottom: 3px; }
+.fr-paste-notice {
+  font-size: 12.5px;
+  color: var(--rust);
+  background: rgba(192, 96, 59, 0.08);
+  border: 1px solid var(--rust-dim);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  line-height: 1.6;
 }
 .fr-input, .fr-textarea, select.fr-input {
   width: 100%;
@@ -588,6 +630,84 @@ function ingName(ing) {
   return typeof ing === "string" ? ing : ing.name;
 }
 
+// Claude/Geminiなどに貼り付け用プロンプトで出力させた
+// *レシピ名* / *分量* / *材料* / *手順* 形式のテキストを分解する。
+// 「*」1〜2個で囲まれた見出し行を区切りとして認識する(**太字**表記にも対応)。
+const PASTE_SECTION_HEADER_RE = /^\s*\*{1,2}\s*(.+?)\s*\*{1,2}\s*[:：]?\s*$/;
+
+function detectPasteSection(label) {
+  const l = label.replace(/[\s　]/g, "");
+  if (/レシピ名|タイトル|料理名/.test(l)) return "title";
+  if (/url|URL|リンク/i.test(l)) return "url";
+  if (/分量|人数|人前/.test(l)) return "servings";
+  if (/材料/.test(l)) return "ingredients";
+  if (/手順|作り方/.test(l)) return "steps";
+  return null;
+}
+
+function parsePastedRecipe(text) {
+  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+  const sections = { title: [], url: [], servings: [], ingredients: [], steps: [] };
+  let current = null;
+
+  for (const rawLine of lines) {
+    const m = rawLine.match(PASTE_SECTION_HEADER_RE);
+    if (m) {
+      const sec = detectPasteSection(m[1]);
+      if (sec) {
+        current = sec;
+        continue;
+      }
+    }
+    if (current && rawLine.trim() !== "") {
+      sections[current].push(rawLine.trim());
+    }
+  }
+
+  const servingsText = toHalfWidthDigits(sections.servings.join(" "));
+  const servingsMatch = servingsText.match(/([0-9]+(?:\.[0-9]+)?)/);
+
+  const stripBullet = (l) => l.replace(/^[-・*]\s*/, "");
+  const stripNumbering = (l) => l.replace(/^[\s]*[0-9０-９]+[.．)、\s]\s*/, "");
+
+  const urlText = sections.url.join(" ").trim();
+  const urlMatch = urlText.match(/https?:\/\/\S+/);
+
+  return {
+    title: sections.title.join(" ").trim(),
+    url: urlMatch ? urlMatch[0] : (urlText && !/^\(.*\)$/.test(urlText) ? urlText : ""),
+    servings: servingsMatch ? Number(servingsMatch[1]) : null,
+    ingredientsText: sections.ingredients.map(stripBullet).join("\n"),
+    stepsText: sections.steps.map((l) => stripBullet(stripNumbering(l))).join("\n"),
+    found:
+      sections.title.length > 0 ||
+      sections.ingredients.length > 0 ||
+      sections.steps.length > 0,
+  };
+}
+
+const RECIPE_EXTRACT_PROMPT = `以下のレシピURLの内容を読み取り、次のフォーマットだけを出力してください。前置きや説明、感想などは一切不要です。
+
+URL: (ここにレシピのURLを貼ってください)
+
+---
+出力フォーマット(見出しの記号 * は必ずそのまま残してください):
+
+*レシピ名*
+(レシピの名前)
+
+*URL*
+(上で渡したURLをそのまま書いてください)
+
+*分量*
+(例: 2人前)
+
+*材料*
+(食材名と分量を1行に1つ。「食材名　分量」の順番で書いてください。例: 鶏むね肉 300g)
+
+*手順*
+(手順を1つずつ1行ずつ書いてください。番号を付けても付けなくても構いません)`;
+
 function ingEditLine(ing) {
   return typeof ing === "string" ? ing : ing.raw || ing.name;
 }
@@ -930,6 +1050,11 @@ export default function FridgeRecipeApp() {
 
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState(null);
+  const [formMode, setFormMode] = useState("manual");
+  const [pasteText, setPasteText] = useState("");
+  const [pasteNotice, setPasteNotice] = useState("");
+  const [promptCopied, setPromptCopied] = useState(false);
+  const promptTextareaRef = useRef(null);
   const [formTitle, setFormTitle] = useState("");
   const [formUrl, setFormUrl] = useState("");
   const [formMemo, setFormMemo] = useState("");
@@ -1025,6 +1150,64 @@ export default function FridgeRecipeApp() {
     setFormServings(4);
     setEditingId(null);
     setShowForm(false);
+    setFormMode("manual");
+    setPasteText("");
+    setPasteNotice("");
+  }
+
+  function applyPastedRecipe() {
+    const parsed = parsePastedRecipe(pasteText);
+    if (!parsed.found) {
+      setPasteNotice("フォーマットを認識できませんでした。*レシピ名* *分量* *材料* *手順* の見出しが含まれているか確認してください。");
+      return;
+    }
+    if (parsed.title) setFormTitle(parsed.title);
+    if (parsed.url) setFormUrl(parsed.url);
+    if (parsed.servings) setFormServings(parsed.servings);
+    if (parsed.ingredientsText) setFormIngredients(parsed.ingredientsText);
+    if (parsed.stepsText) setFormSteps(parsed.stepsText);
+    setPasteNotice("");
+    setFormMode("manual");
+  }
+
+  function copyExtractPrompt() {
+    const text = RECIPE_EXTRACT_PROMPT;
+
+    const legacyCopy = () => {
+      const el = promptTextareaRef.current;
+      if (!el) return false;
+      try {
+        el.focus();
+        el.select();
+        el.setSelectionRange(0, text.length);
+        const ok = document.execCommand("copy");
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+
+    const onSuccess = () => {
+      setPromptCopied(true);
+      setPasteNotice("");
+      setTimeout(() => setPromptCopied(false), 2000);
+    };
+    const onFailure = () => {
+      setPasteNotice(
+        "自動コピーができませんでした。下のプロンプト欄をタップすると全選択されるので、そのままコピーしてください。"
+      );
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(onSuccess, () => {
+        if (legacyCopy()) onSuccess();
+        else onFailure();
+      });
+    } else if (legacyCopy()) {
+      onSuccess();
+    } else {
+      onFailure();
+    }
   }
 
   async function handlePhotoChange(file) {
@@ -1232,6 +1415,76 @@ export default function FridgeRecipeApp() {
                 <div className="fr-recipe-title" style={{ marginBottom: 8 }}>
                   {editingId ? "レシピを編集" : "新しいレシピ"}
                 </div>
+
+                <div className="fr-form-tabs">
+                  <button
+                    type="button"
+                    className={`fr-form-tab ${formMode === "manual" ? "active" : ""}`}
+                    onClick={() => setFormMode("manual")}
+                  >
+                    手動で入力
+                  </button>
+                  <button
+                    type="button"
+                    className={`fr-form-tab ${formMode === "paste" ? "active" : ""}`}
+                    onClick={() => setFormMode("paste")}
+                  >
+                    貼り付けで入力
+                  </button>
+                </div>
+
+                {formMode === "paste" && (
+                  <div>
+                    <div className="fr-paste-hint">
+                      Claude や Gemini にレシピのURLを渡して、材料・手順を整理してもらってから貼り付けると、自動で下の項目に振り分けられます。
+                      <ol>
+                        <li>下の「AIへのプロンプトをコピー」を押す</li>
+                        <li>Claude / Gemini に貼り付け、URL部分を差し替えて送信</li>
+                        <li>返ってきたテキストを丸ごとコピーし、下の枠に貼り付け</li>
+                        <li>「項目に反映する」を押す</li>
+                      </ol>
+                    </div>
+                    <button
+                      type="button"
+                      className="fr-btn"
+                      style={{ background: "var(--panel-2)", color: "var(--fresh)", marginBottom: 10 }}
+                      onClick={copyExtractPrompt}
+                    >
+                      {promptCopied ? "コピーしました" : "AIへのプロンプトをコピー"}
+                    </button>
+                    {pasteNotice && <div className="fr-paste-notice">{pasteNotice}</div>}
+                    <span className="fr-label">↑タップでコピーできない場合は、下の欄をタップすると全選択されます</span>
+                    <textarea
+                      ref={promptTextareaRef}
+                      className="fr-textarea"
+                      readOnly
+                      value={RECIPE_EXTRACT_PROMPT}
+                      onFocus={(e) => e.target.select()}
+                      onClick={(e) => e.target.select()}
+                      style={{ minHeight: 130, fontSize: 12.5, color: "var(--muted)", marginBottom: 12 }}
+                    />
+                    <span className="fr-label">AIの回答をここに貼り付け</span>
+                    <textarea
+                      className="fr-textarea"
+                      placeholder={"*レシピ名*\n鶏むね肉の照り焼き\n\n*URL*\nhttps://example.com/recipe/123\n\n*分量*\n2人前\n\n*材料*\n鶏むね肉 300g\n醤油 大さじ2\n\n*手順*\n鶏肉を一口大に切る\nフライパンで焼き色をつける"}
+                      value={pasteText}
+                      onChange={(e) => setPasteText(e.target.value)}
+                      style={{ minHeight: 180 }}
+                    />
+                    <button
+                      type="button"
+                      className="fr-btn"
+                      onClick={applyPastedRecipe}
+                      disabled={!pasteText.trim()}
+                      style={{ marginTop: 4 }}
+                    >
+                      項目に反映する
+                    </button>
+                  </div>
+                )}
+
+                {formMode === "manual" && (
+                  <>
                 <span className="fr-label">レシピ名</span>
                 <input
                   className="fr-input"
@@ -1343,6 +1596,8 @@ export default function FridgeRecipeApp() {
                     {editingId ? "更新する" : "保存する"}
                   </button>
                 </div>
+                  </>
+                )}
               </div>
             )}
 
